@@ -43,6 +43,9 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import dev.notune.transcribe.neo.Bridge
 import dev.notune.transcribe.neo.Discovery
+import dev.notune.transcribe.neo.DownloadHub
+import dev.notune.transcribe.neo.DownloadState
+import dev.notune.transcribe.neo.ModelDownloader
 import dev.notune.transcribe.neo.NeoClient
 import dev.notune.transcribe.neo.NeoError
 import dev.notune.transcribe.neo.SecureStore
@@ -84,6 +87,10 @@ class NeoActivity : AppCompatActivity() {
     private var webDestroyed = false
     private var pendingMic: Bridge.Request? = null
     private var pendingMicAt = 0L
+
+    // Descarga del modelo de voz (ModelDownloadService): el avance llega a la página como "model_progress".
+    private val dlListener = DownloadHub.Listener { s -> onDownload(s) }
+    private var askedNotifications = false
 
     // QR del micrófono: la página espera la respuesta de "scanQr" mientras la cámara está abierta
     private var pendingScan: Bridge.Request? = null
@@ -133,6 +140,7 @@ class NeoActivity : AppCompatActivity() {
         }
 
         setupWebView()
+        ModelDownloader.hub.addListener(dlListener)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (web.canGoBack()) web.goBack() else finish()
@@ -267,6 +275,72 @@ class NeoActivity : AppCompatActivity() {
             }
             "deviceName" -> post(Bridge.ok(req.id, JSONObject().put("name", deviceName())))
             "scanQr" -> scanQr(req)
+            "modelDownload" -> modelDownload(req)
+            "modelDownloadCancel" -> {
+                ModelDownloadService.cancel()
+                post(Bridge.ok(req.id, JSONObject()))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ model download
+
+    /**
+     * Starts downloading the recommended voice model. Answers {state:"descargando"} (progress follows as
+     * "model_progress" events), or {state:"datos"} on mobile data unless args.allowMobile is true (the page
+     * asks the doctor and calls again). args.discard throws away a partial download first.
+     */
+    private fun modelDownload(req: Bridge.Request) {
+        val running = JSONObject().put("state", ModelDownloader.DESCARGANDO)
+        if (ModelDownloader.hub.isRunning) {
+            post(Bridge.ok(req.id, running))
+            return
+        }
+        when (ModelDownloadService.networkCheck(this, req.args.optBoolean("allowMobile", false))) {
+            ModelDownloader.SIN_RED -> {
+                post(Bridge.error(req.id, ModelDownloader.MSG_SIN_INTERNET))
+                return
+            }
+            ModelDownloader.DATOS -> {
+                post(Bridge.ok(req.id, JSONObject().put("state", ModelDownloader.DATOS).put("msg", ModelDownloader.MSG_DATOS)))
+                return
+            }
+        }
+        micCancelQuiet()
+        val err = ModelDownloadService.start(this, req.args.optBoolean("discard", false))
+        if (err != null) {
+            post(Bridge.error(req.id, err))
+            return
+        }
+        post(Bridge.ok(req.id, running))
+        askNotificationsOnce()
+    }
+
+    /** Android 13+: ask once to show the download's progress notification (the download works without it). */
+    private fun askNotificationsOnce() {
+        if (askedNotifications || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        askedNotifications = true
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF)
+        }
+    }
+
+    /** From the download thread (ModelDownloader.hub), at most 4 times per second. */
+    private fun onDownload(s: DownloadState) {
+        event("model_progress", s.toJson())
+        // The model is in place and selected: load it now, so the first dictation is quick.
+        if (s.state == ModelDownloader.CARGANDO) main.post { reloadAfterDownload() }
+    }
+
+    private fun reloadAfterDownload() {
+        if (isFinishing || isDestroyed) return
+        lastStatus = "Loading model..."
+        modelFailed = false
+        if (!libsLoaded) return
+        try {
+            reloadModelNative(this)
+        } catch (t: Throwable) {
+            Log.w(TAG, "model reload failed: ${t.javaClass.simpleName}")
         }
     }
 
@@ -327,7 +401,7 @@ class NeoActivity : AppCompatActivity() {
 
     private fun micStart(req: Bridge.Request) {
         if (!ModelStore.hasAnyModel(this)) {
-            post(Bridge.error(req.id, "Falta el modelo de voz. Ve a Ajustes e importa el modelo."))
+            post(Bridge.error(req.id, "Falta el modelo de voz. Toca «Descargar modelo de voz»."))
             return
         }
         if (!libsLoaded) {
@@ -397,7 +471,7 @@ class NeoActivity : AppCompatActivity() {
         val s = lastStatus
         val failed = has && modelFailed
         val status = when {
-            !has -> "Falta el modelo de voz. Toca «Importar modelo» y elige el archivo .gguf."
+            !has -> "Falta el modelo de voz. Toca «Descargar modelo de voz»."
             failed -> "El modelo de voz no cargó. Toca «Importar modelo» y elige el archivo otra vez."
             s.startsWith("Loading") || s.startsWith("Waiting") || s.startsWith("Checking") -> "Cargando el modelo de voz…"
             else -> "Listo para dictar."
@@ -406,10 +480,14 @@ class NeoActivity : AppCompatActivity() {
         if (has && !failed && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             ensureNative()
         }
-        return JSONObject()
+        val o = JSONObject()
             .put("ready", has && !failed)
             .put("name", if (!has) "" else active.ifEmpty { getString(R.string.models_builtin) })
             .put("status", status)
+            .put("canDownload", true)
+        // A download that is running, or that stopped with an error or a cancel: the page redraws it.
+        ModelDownloader.hub.status()?.let { o.put("download", it) }
+        return o
     }
 
     /** Spanish hint for models that take a language (harmless for Parakeet, which detects it). */
@@ -465,6 +543,7 @@ class NeoActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        ModelDownloader.hub.removeListener(dlListener)
         micCancelQuiet()
         if (nativeReady) {
             try {
@@ -487,10 +566,12 @@ class NeoActivity : AppCompatActivity() {
     private external fun startRecording(autoStop: Boolean)
     private external fun stopRecording()
     private external fun cancelRecording()
+    private external fun reloadModelNative(activity: NeoActivity)
 
     companion object {
         private const val TAG = "NeoRecords"
         private const val REQ_MIC = 401
+        private const val REQ_NOTIF = 402
         const val ASSET_HOST = "appassets.androidplatform.net"
         const val ORIGIN = "https://$ASSET_HOST"
         const val START_URL = "$ORIGIN/assets/ui/index.html"

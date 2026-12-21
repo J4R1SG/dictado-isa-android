@@ -9,16 +9,16 @@ import org.json.JSONTokener
  * Message format between the page (assets/ui) and the app. The page sends
  * NeoBridge.postMessage(JSON.stringify({id, op, args})); the app answers
  * {id, ok:true, data} or {id, ok:false, error:"<Spanish>", status?} and pushes events
- * {event:"mic_level"|"mic_status"|"mic_text", data}.
+ * {event:"mic_level"|"mic_status"|"mic_text"|"model_progress", data}.
  */
 object Bridge {
     const val MAX_MESSAGE = 256 * 1024
     val OPS = setOf(
         "discover", "connect", "login", "logout", "me", "changePassword", "api",
         "micStart", "micStop", "micCancel", "modelStatus", "importModel", "deviceName", "forget",
-        "scanQr",
+        "scanQr", "modelDownload", "modelDownloadCancel",
     )
-    val EVENTS = setOf("mic_level", "mic_status", "mic_text")
+    val EVENTS = setOf("mic_level", "mic_status", "mic_text", "model_progress")
 
     class Request(val id: Any, val op: String, val args: JSONObject)
 

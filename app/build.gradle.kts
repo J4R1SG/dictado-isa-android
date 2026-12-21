@@ -22,8 +22,8 @@ android {
         applicationId = "dev.j4r1sg.dictado"
         minSdk = 26
         targetSdk = 36
-        versionCode = 108
-        versionName = "1.0.0-beta.9"
+        versionCode = 109
+        versionName = "1.0.0-beta.10"
         ndk {
             abiFilters += targetAbis
         }

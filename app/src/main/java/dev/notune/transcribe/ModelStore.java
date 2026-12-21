@@ -31,6 +31,11 @@ public final class ModelStore {
     public static final String RECOMMENDED_SIZE = "486 MB";
     public static final String RECOMMENDED_URL =
             "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/main/parakeet-ultra-Q4_K_M.gguf";
+    /** File name, exact size and SHA-256 of the recommended model (same as modelPackFiles in app/build.gradle.kts). */
+    public static final String RECOMMENDED_FILE = "parakeet-ultra-Q4_K_M.gguf";
+    public static final long RECOMMENDED_BYTES = 486280096L;
+    public static final String RECOMMENDED_SHA256 =
+            "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9";
 
     private static Boolean builtin;
 

@@ -1,12 +1,13 @@
 //! Voice for NeoActivity (the Neo Records app): same session code the old
 //! RecognizeActivity popup used, exported under NeoActivity's JNI names.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use jni::objects::{JClass, JObject};
 use jni::JNIEnv;
 use once_cell::sync::Lazy;
 
+use crate::engine;
 use crate::voice_session::{self, VoiceSessionState};
 
 static NEO_STATE: Lazy<Mutex<Option<VoiceSessionState>>> = Lazy::new(|| Mutex::new(None));
@@ -71,4 +72,30 @@ pub unsafe extern "system" fn Java_dev_notune_transcribe_NeoActivity_cancelRecor
     if let Some(state) = guard.as_mut() {
         crate::voice_session::cancel_recording(env, state);
     }
+}
+
+/// Called after the voice model was downloaded in the app: drops the current
+/// engine and loads the newly selected model, reporting progress through
+/// NeoActivity's `onStatusUpdate` (same as ModelsActivity's reload in models.rs).
+#[no_mangle]
+pub unsafe extern "system" fn Java_dev_notune_transcribe_NeoActivity_reloadModelNative(
+    env: JNIEnv,
+    _class: JClass,
+    activity: JObject,
+) {
+    android_logger::init_once(
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
+    );
+    let vm = match env.get_java_vm() {
+        Ok(vm) => Arc::new(vm),
+        Err(_) => return,
+    };
+    let activity_ref = match env.new_global_ref(&activity) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    std::thread::spawn(move || {
+        engine::reset();
+        let _ = engine::ensure_loaded_from_thread(&vm, &activity_ref);
+    });
 }

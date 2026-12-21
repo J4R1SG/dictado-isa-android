@@ -23,6 +23,9 @@ import androidx.appcompat.app.AppCompatActivity;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
 
+import dev.notune.transcribe.neo.DownloadHub;
+import dev.notune.transcribe.neo.ModelDownloader;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -38,10 +41,10 @@ import java.util.Locale;
 /**
  * Lets the user pick the speech model: the built-in Parakeet model (not in
  * F-Droid builds), or any transcribe.cpp GGUF model imported from a locally
- * downloaded file. Import goes through the system file picker (SAF), so the
- * app itself needs no internet or storage permission — download links are
- * only *shown* here and open in the browser. Without any model, the screen
- * leads through downloading the recommended one and importing it.
+ * downloaded file. Import goes through the system file picker (SAF). The
+ * recommended model can also be downloaded by the app itself
+ * (ModelDownloadService, checked with its SHA-256); the other links open in
+ * the browser.
  *
  * The selection is stored as marker files in filesDir (same pattern as the
  * other settings), read by the Rust engine loader:
@@ -125,8 +128,7 @@ public class ModelsActivity extends AppCompatActivity {
         });
 
         findViewById(R.id.btn_model_links).setOnClickListener(v -> showLinksDialog());
-        findViewById(R.id.btn_download_recommended).setOnClickListener(v ->
-                openInBrowser(ModelStore.RECOMMENDED_URL));
+        findViewById(R.id.btn_download_recommended).setOnClickListener(v -> downloadRecommended(false));
         if (!ModelStore.hasBuiltinModel(this)) {
             ((TextView) findViewById(R.id.txt_models_desc)).setText(R.string.models_desc_no_builtin);
         }
@@ -485,6 +487,48 @@ public class ModelsActivity extends AppCompatActivity {
             Log.w(TAG, "Failed to query size", e);
         }
         return -1;
+    }
+
+    /** Same in-app download as the phone page's «Descargar modelo de voz». */
+    private void downloadRecommended(boolean allowMobile) {
+        String net = ModelDownloadService.networkCheck(this, allowMobile);
+        if (ModelDownloader.SIN_RED.equals(net)) {
+            snackbar(ModelDownloader.MSG_SIN_INTERNET);
+            return;
+        }
+        if (ModelDownloader.DATOS.equals(net)) {
+            new MaterialAlertDialogBuilder(this)
+                    .setMessage(ModelDownloader.MSG_DATOS)
+                    .setPositiveButton("Descargar", (d, w) -> downloadRecommended(true))
+                    .setNegativeButton("Ahora no", null)
+                    .show();
+            return;
+        }
+        String err = ModelDownloadService.start(this, false);
+        snackbar(err != null ? err : "Descargando el modelo de voz. El avance se ve en la notificación.");
+    }
+
+    private final DownloadHub.Listener downloadListener = s -> {
+        if (ModelDownloader.LISTO.equals(s.getState())) {
+            runOnUiThread(() -> {
+                refreshList();
+                snackbar("El modelo de voz ya está listo.");
+            });
+        } else if (ModelDownloader.ERROR.equals(s.getState()) && s.getMsg() != null) {
+            runOnUiThread(() -> snackbar(s.getMsg()));
+        }
+    };
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        ModelDownloader.hub.addListener(downloadListener);
+    }
+
+    @Override
+    protected void onPause() {
+        ModelDownloader.hub.removeListener(downloadListener);
+        super.onPause();
     }
 
     private void snackbar(String message) {

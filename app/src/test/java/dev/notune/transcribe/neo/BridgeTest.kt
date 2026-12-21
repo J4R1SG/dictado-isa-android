@@ -69,6 +69,13 @@ class BridgeTest {
         assertFalse(ev.has("id"))
         assertEquals("Listening...", JSONObject(Bridge.event("mic_status", JSONObject().put("status", "Listening...")))
             .getJSONObject("data").getString("status"))
+        val pr = JSONObject(Bridge.event("model_progress", DownloadState("descargando", 10, 100).toJson()))
+        assertEquals("model_progress", pr.getString("event"))
+        assertEquals("descargando", pr.getJSONObject("data").getString("state"))
+        assertEquals(10L, pr.getJSONObject("data").getLong("done"))
+        assertEquals(100L, pr.getJSONObject("data").getLong("total"))
+        assertFalse(pr.getJSONObject("data").has("msg"))
+        assertTrue("modelDownload" in Bridge.OPS && "modelDownloadCancel" in Bridge.OPS && "importModel" in Bridge.OPS)
         try {
             Bridge.event("other", null)
             fail("unknown event")

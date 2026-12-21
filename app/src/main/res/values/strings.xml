@@ -45,5 +45,5 @@
     <string name="no_model_title">Falta el modelo de voz</string>
     <string name="no_model_steps">1. Descarga el archivo del modelo (.gguf) en el navegador.\n2. Toca «Importar el modelo» y elige ese archivo (normalmente en Descargas).\n\nDespués puedes borrarlo de Descargas.</string>
     <string name="btn_download_recommended">Descargar el modelo recomendado (486 MB)</string>
-    <string name="no_model_short">Falta el modelo de voz. Ve a Ajustes e importa el modelo.</string>
+    <string name="no_model_short">Falta el modelo de voz. Toca «Descargar modelo de voz».</string>
 </resources>
