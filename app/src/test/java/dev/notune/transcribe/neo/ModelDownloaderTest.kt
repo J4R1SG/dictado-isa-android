@@ -335,6 +335,103 @@ class ModelDownloaderTest {
         assertNotNull(hub.last)
     }
 
+    @Test
+    fun continueRightAfterCancelStartsAgainInsteadOfBeingLost() {
+        val hub = DownloadHub { 0L }
+        val seen = mutableListOf<DownloadState>()
+        hub.addListener { seen.add(it) }
+        assertFalse(hub.queueRestart(false)) // nothing running
+
+        assertTrue(hub.begin(0, 100))
+        assertFalse(hub.queueRestart(false)) // running and not cancelled: nothing to queue
+        assertTrue(hub.cancel())
+        assertTrue(hub.queueRestart(false)) // «Continuar» while the cancelled run is still stopping
+        assertTrue(hub.queueRestart(true)) // «Empezar de nuevo» on top of it wins
+
+        var ended = false
+        val again = hub.finish(DownloadState(ModelDownloader.CANCELADO, 40, 100)) { ended = true }
+        assertEquals(true, again)
+        assertFalse(ended)
+        assertTrue(hub.isRunning)
+        assertFalse(hub.isCancelled)
+        assertTrue(seen.none { it.state == ModelDownloader.CANCELADO }) // the page never sees "cancelado"
+
+        // No restart queued: the run ends as before.
+        assertNull(hub.finish(DownloadState(ModelDownloader.ERROR, 50, 100, ModelDownloader.MSG_CORTADA)) { ended = true })
+        assertTrue(ended)
+        assertFalse(hub.isRunning)
+        assertEquals(ModelDownloader.ERROR, seen.last().state)
+    }
+
+    @Test
+    fun cancelAgainDropsTheQueuedRestartAndAFinishedModelIsNotDownloadedAgain() {
+        val hub = DownloadHub { 0L }
+        assertTrue(hub.begin(0, 100))
+        assertTrue(hub.cancel())
+        assertTrue(hub.queueRestart(false))
+        assertTrue(hub.cancel()) // cancelled again: the restart is dropped
+        assertNull(hub.finish(DownloadState(ModelDownloader.CANCELADO, 10, 100)))
+        assertFalse(hub.isRunning)
+
+        assertTrue(hub.begin(0, 100))
+        assertTrue(hub.cancel())
+        assertTrue(hub.queueRestart(false))
+        // The model finished anyway: no second download.
+        assertNull(hub.finish(DownloadState(ModelDownloader.LISTO, 100, 100)))
+        assertFalse(hub.isRunning)
+        assertEquals(ModelDownloader.LISTO, hub.last!!.state)
+    }
+
+    @Test
+    fun listoWaitsForTheEngine() {
+        val g = LoadGate()
+        val cargando = DownloadState(ModelDownloader.CARGANDO, 100, 100)
+        val listo = DownloadState(ModelDownloader.LISTO, 100, 100)
+        // No reload going on: everything passes.
+        assertEquals(listo, g.pass(listo))
+        assertNull(g.loaded(null))
+
+        g.loading()
+        assertEquals(cargando, g.pass(cargando))
+        assertNull(g.pass(listo)) // held back while the engine loads
+        assertEquals(ModelDownloader.LISTO, g.loaded(null)!!.state)
+        assertNull(g.loaded(null)) // only once
+
+        g.loading()
+        assertNull(g.pass(listo))
+        val err = g.loaded("no cargó")!!
+        assertEquals(ModelDownloader.ERROR, err.state)
+        assertEquals("no cargó", err.msg)
+
+        // The engine answered before "listo" arrived.
+        g.loading()
+        assertNull(g.loaded("falló"))
+        assertEquals(ModelDownloader.ERROR, g.pass(listo)!!.state)
+        assertEquals(listo, g.pass(listo)) // later downloads are not changed
+        val prog = DownloadState(ModelDownloader.DESCARGANDO, 5, 100)
+        g.loading()
+        assertEquals(prog, g.pass(prog))
+    }
+
+    @Test
+    fun leftoverPartialFiles() {
+        val now = 100_000_000L
+        val old = now - ModelDownloader.STALE_PART_MS
+        val fresh = now - 1_000
+        val part = "$NAME.part"
+        val files = listOf(
+            Pair(part, old),
+            Pair("otro (1).gguf.part", old),
+            Pair("importando.gguf.part", fresh),
+            Pair(NAME, old),
+            Pair("x.gguf", old),
+        )
+        assertEquals(listOf("otro (1).gguf.part"), ModelDownloader.partialsToDelete(files, part, now, dropDownloadPart = false))
+        assertEquals(listOf(part, "otro (1).gguf.part"), ModelDownloader.partialsToDelete(files, part, now, dropDownloadPart = true))
+        // The download's own partial file is kept however old it is, while no model is in use.
+        assertTrue(ModelDownloader.partialsToDelete(listOf(Pair(part, 0L)), part, now, false).isEmpty())
+    }
+
     companion object {
         private const val NAME = "parakeet-ultra-Q4_K_M.gguf"
         private const val START = "https://huggingface.example/m.gguf"

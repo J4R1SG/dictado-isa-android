@@ -82,7 +82,19 @@ class ModelDownloadService : Service() {
         }
     }
 
-    private fun work(discard: Boolean) {
+    private fun work(first: Boolean) {
+        val hub = ModelDownloader.hub
+        var discard = first
+        while (true) {
+            val end = runOnce(discard)
+            // «Continuar» tapped while the cancelled run was still stopping: run again instead of ending.
+            val again = hub.finish(end) { working.set(false) } ?: break
+            discard = again
+        }
+        main.post { if (!working.get()) finish() }
+    }
+
+    private fun runOnce(discard: Boolean): DownloadState {
         val hub = ModelDownloader.hub
         val total = ModelStore.RECOMMENDED_BYTES
         var end: DownloadState
@@ -128,9 +140,7 @@ class ModelDownloadService : Service() {
             }
             if (wake.isHeld) wake.release()
         }
-        working.set(false)
-        hub.end(end)
-        main.post { if (!working.get()) finish() }
+        return end
     }
 
     @Suppress("DEPRECATION")
@@ -230,6 +240,8 @@ class ModelDownloadService : Service() {
         @JvmStatic
         fun start(ctx: Context, discard: Boolean): String? {
             val hub = ModelDownloader.hub
+            // A cancelled run that is still stopping starts again by itself as soon as it stops.
+            if (hub.queueRestart(discard)) return null
             val part = File(ModelStore.modelsDir(ctx), ModelStore.RECOMMENDED_FILE + ".part")
             val have = if (discard || !part.exists()) 0L else part.length().coerceAtMost(ModelStore.RECOMMENDED_BYTES)
             if (!hub.begin(have, ModelStore.RECOMMENDED_BYTES)) return null
@@ -241,6 +253,52 @@ class ModelDownloadService : Service() {
                 hub.end(DownloadState(ModelDownloader.ERROR, have, ModelStore.RECOMMENDED_BYTES, ModelDownloader.MSG_NO_EMPIEZA))
                 ModelDownloader.MSG_NO_EMPIEZA
             }
+        }
+
+        /** True when the recommended model is already on the phone, complete (nothing to download). */
+        @JvmStatic
+        fun recommendedInstalled(ctx: Context): Boolean {
+            val f = File(ModelStore.modelsDir(ctx), ModelStore.RECOMMENDED_FILE)
+            return f.isFile && f.length() == ModelStore.RECOMMENDED_BYTES
+        }
+
+        /**
+         * Deletes partial files nobody will use: imports that died (any other "*.part" not written for a
+         * while) and, once a model is in use and nothing downloads, the download's own partial file.
+         */
+        @JvmStatic
+        fun cleanPartials(ctx: Context) {
+            try {
+                val dir = ModelStore.modelsDir(ctx)
+                val files = dir.listFiles() ?: return
+                val drop = !ModelDownloader.hub.isRunning && ModelStore.hasAnyModel(ctx)
+                val gone = ModelDownloader.partialsToDelete(
+                    files.filter { it.isFile }.map { Pair(it.name, it.lastModified()) },
+                    ModelStore.RECOMMENDED_FILE + ".part",
+                    System.currentTimeMillis(),
+                    drop,
+                )
+                for (name in gone) {
+                    // Check again right before deleting: a download may have started meanwhile.
+                    if (name == ModelStore.RECOMMENDED_FILE + ".part" && ModelDownloader.hub.isRunning) continue
+                    File(dir, name).delete()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "could not clean partial files: ${e.javaClass.simpleName}")
+            }
+        }
+
+        /**
+         * A partial download left from before (the app was closed): {state:"cancelado",done,total} so the
+         * page offers «Continuar» or «Empezar de nuevo». Null when there is none or a download is running.
+         */
+        @JvmStatic
+        fun leftoverPartial(ctx: Context): DownloadState? {
+            if (ModelDownloader.hub.isRunning) return null
+            val part = File(ModelStore.modelsDir(ctx), ModelStore.RECOMMENDED_FILE + ".part")
+            if (!part.isFile || part.length() <= 0) return null
+            val total = ModelStore.RECOMMENDED_BYTES
+            return DownloadState(ModelDownloader.CANCELADO, part.length().coerceAtMost(total), total)
         }
 
         /** Stops a running download; the partial file stays so it can continue later. */

@@ -1,8 +1,11 @@
 package dev.notune.transcribe;
 
+import android.Manifest;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.format.Formatter;
@@ -24,6 +27,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.snackbar.Snackbar;
 
 import dev.notune.transcribe.neo.DownloadHub;
+import dev.notune.transcribe.neo.DownloadState;
 import dev.notune.transcribe.neo.ModelDownloader;
 
 import java.io.File;
@@ -54,6 +58,7 @@ import java.util.Locale;
 public class ModelsActivity extends AppCompatActivity {
     private static final String TAG = "ModelsActivity";
     private static final int REQ_PICK_MODEL = 301;
+    private static final int REQ_NOTIF = 302;
     /** Keep this much free space beyond the model file itself. */
     private static final long FREE_SPACE_MARGIN = 64L * 1024 * 1024;
 
@@ -106,6 +111,12 @@ public class ModelsActivity extends AppCompatActivity {
     private TextView importText;
     private Button importButton;
     private Spinner languageSpinner;
+    /** True while a file is being imported (the progress area is then the import's). */
+    private boolean importing = false;
+    /** True while the progress area shows the model download. */
+    private boolean downloadShown = false;
+    /** The download state already shown, so coming back only tells what changed meanwhile. */
+    private DownloadState seenDownload;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -119,6 +130,7 @@ public class ModelsActivity extends AppCompatActivity {
         importText = findViewById(R.id.txt_import);
         importButton = findViewById(R.id.btn_import);
         languageSpinner = findViewById(R.id.spinner_language);
+        seenDownload = ModelDownloader.hub.getLast();
 
         importButton.setOnClickListener(v -> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
@@ -404,6 +416,8 @@ public class ModelsActivity extends AppCompatActivity {
     }
 
     private void importModel(Uri uri, String name, long size) {
+        importing = true;
+        downloadShown = false;
         importButton.setEnabled(false);
         importArea.setVisibility(View.VISIBLE);
         importBar.setIndeterminate(size <= 0);
@@ -446,6 +460,7 @@ public class ModelsActivity extends AppCompatActivity {
             boolean success = ok && tmp.renameTo(dest);
             if (!success) tmp.delete();
             runOnUiThread(() -> {
+                importing = false;
                 importButton.setEnabled(true);
                 importArea.setVisibility(View.GONE);
                 if (success) {
@@ -454,6 +469,8 @@ public class ModelsActivity extends AppCompatActivity {
                     // A freshly imported model is the one the user wants to dictate with.
                     ModelStore.setActiveModel(this, dest.getName());
                     refreshList();
+                    // A model is in use now: a partial download left behind only takes space.
+                    ModelDownloadService.cleanPartials(this);
                     if (!before.equals(ModelStore.activeModel(this))) {
                         setStatus(getString(R.string.models_loading));
                         reloadModelNative(this);
@@ -491,6 +508,18 @@ public class ModelsActivity extends AppCompatActivity {
 
     /** Same in-app download as the phone page's «Descargar modelo de voz». */
     private void downloadRecommended(boolean allowMobile) {
+        if (!ModelDownloader.hub.isRunning() && ModelDownloadService.recommendedInstalled(this)) {
+            // Already on the phone: just use it, never download the 486 MB again.
+            String before = ModelStore.activeModel(this);
+            ModelStore.setActiveModel(this, ModelStore.RECOMMENDED_FILE);
+            refreshList();
+            if (!before.equals(ModelStore.activeModel(this))) {
+                setStatus(getString(R.string.models_loading));
+                reloadModelNative(this);
+            }
+            snackbar("El modelo de voz ya está en el teléfono.");
+            return;
+        }
         String net = ModelDownloadService.networkCheck(this, allowMobile);
         if (ModelDownloader.SIN_RED.equals(net)) {
             snackbar(ModelDownloader.MSG_SIN_INTERNET);
@@ -505,29 +534,86 @@ public class ModelsActivity extends AppCompatActivity {
             return;
         }
         String err = ModelDownloadService.start(this, false);
-        snackbar(err != null ? err : "Descargando el modelo de voz. El avance se ve en la notificación.");
+        if (err != null) {
+            snackbar(err);
+            return;
+        }
+        snackbar("Descargando el modelo de voz. El avance se ve aquí abajo.");
+        showDownload(ModelDownloader.hub.getLast());
+        askNotifications();
     }
 
-    private final DownloadHub.Listener downloadListener = s -> {
-        if (ModelDownloader.LISTO.equals(s.getState())) {
-            runOnUiThread(() -> {
-                refreshList();
-                snackbar("El modelo de voz ya está listo.");
-            });
-        } else if (ModelDownloader.ERROR.equals(s.getState()) && s.getMsg() != null) {
-            runOnUiThread(() -> snackbar(s.getMsg()));
+    /** Android 13+: ask to show the download's progress notification (the download works without it). */
+    private void askNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
         }
-    };
+    }
+
+    /** Shows the running download in the progress area of this screen; hides it when it ends. */
+    private void showDownload(DownloadState s) {
+        if (importing) return;
+        if (s == null || s.getTerminal() || !ModelDownloader.hub.isRunning()) {
+            if (downloadShown) {
+                importArea.setVisibility(View.GONE);
+                downloadShown = false;
+            }
+            return;
+        }
+        downloadShown = true;
+        importArea.setVisibility(View.VISIBLE);
+        String st = s.getState();
+        boolean counting = ModelDownloader.DESCARGANDO.equals(st) && s.getTotal() > 0;
+        int pct = counting ? (int) Math.max(0, Math.min(100, s.getDone() * 100 / s.getTotal())) : 0;
+        importBar.setIndeterminate(!counting);
+        importBar.setMax(100);
+        importBar.setProgress(pct);
+        if (ModelDownloader.VERIFICANDO.equals(st)) {
+            importText.setText("Revisando el archivo…");
+        } else if (ModelDownloader.CARGANDO.equals(st)) {
+            importText.setText("Preparando el modelo de voz…");
+        } else {
+            importText.setText("Descargando el modelo de voz… " + pct + " %");
+        }
+    }
+
+    /** Tells what the download did while this screen was not showing (or just now). */
+    private void tellDownloadEnd(DownloadState s) {
+        if (s == null) return;
+        if (ModelDownloader.LISTO.equals(s.getState())) {
+            refreshList();
+            snackbar("El modelo de voz ya está listo.");
+        } else if (ModelDownloader.ERROR.equals(s.getState()) && s.getMsg() != null) {
+            snackbar(s.getMsg());
+        }
+    }
+
+    private final DownloadHub.Listener downloadListener = s -> runOnUiThread(() -> {
+        showDownload(s);
+        if (s.getTerminal()) {
+            seenDownload = s;
+            tellDownloadEnd(s);
+        }
+    });
 
     @Override
     protected void onResume() {
         super.onResume();
         ModelDownloader.hub.addListener(downloadListener);
+        // The download may have ended while this screen was paused: show the list as it is now.
+        refreshList();
+        DownloadState now = ModelDownloader.hub.getLast();
+        if (now != null && now != seenDownload && now.getTerminal()) tellDownloadEnd(now);
+        seenDownload = now;
+        showDownload(now);
+        ModelDownloadService.cleanPartials(this);
     }
 
     @Override
     protected void onPause() {
         ModelDownloader.hub.removeListener(downloadListener);
+        seenDownload = ModelDownloader.hub.getLast();
         super.onPause();
     }
 

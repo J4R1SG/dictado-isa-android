@@ -45,6 +45,7 @@ import dev.notune.transcribe.neo.Bridge
 import dev.notune.transcribe.neo.Discovery
 import dev.notune.transcribe.neo.DownloadHub
 import dev.notune.transcribe.neo.DownloadState
+import dev.notune.transcribe.neo.LoadGate
 import dev.notune.transcribe.neo.ModelDownloader
 import dev.notune.transcribe.neo.NeoClient
 import dev.notune.transcribe.neo.NeoError
@@ -91,6 +92,9 @@ class NeoActivity : AppCompatActivity() {
     // Descarga del modelo de voz (ModelDownloadService): el avance llega a la página como "model_progress".
     private val dlListener = DownloadHub.Listener { s -> onDownload(s) }
     private var askedNotifications = false
+    // The page gets "listo" only once the engine loaded the downloaded model (or "error" if it failed).
+    private val loadGate = LoadGate()
+    private val loadTimeout = Runnable { releaseLoad(null) }
 
     // QR del micrófono: la página espera la respuesta de "scanQr" mientras la cámara está abierta
     private var pendingScan: Bridge.Request? = null
@@ -292,7 +296,9 @@ class NeoActivity : AppCompatActivity() {
      */
     private fun modelDownload(req: Bridge.Request) {
         val running = JSONObject().put("state", ModelDownloader.DESCARGANDO)
-        if (ModelDownloader.hub.isRunning) {
+        // A download that was cancelled but is still stopping goes on to ModelDownloadService.start,
+        // which starts it again as soon as it stops (the tap is not lost).
+        if (ModelDownloader.hub.isRunning && !ModelDownloader.hub.isCancelled) {
             post(Bridge.ok(req.id, running))
             return
         }
@@ -327,21 +333,35 @@ class NeoActivity : AppCompatActivity() {
 
     /** From the download thread (ModelDownloader.hub), at most 4 times per second. */
     private fun onDownload(s: DownloadState) {
-        event("model_progress", s.toJson())
-        // The model is in place and selected: load it now, so the first dictation is quick.
+        // The model is in place and selected: load it now, so the first dictation is quick. "listo" is
+        // held back until the engine says the model loaded.
+        if (s.state == ModelDownloader.CARGANDO) loadGate.loading()
+        loadGate.pass(s)?.let { event("model_progress", it.toJson()) }
         if (s.state == ModelDownloader.CARGANDO) main.post { reloadAfterDownload() }
     }
 
     private fun reloadAfterDownload() {
-        if (isFinishing || isDestroyed) return
+        if (isFinishing || isDestroyed || !libsLoaded) {
+            // Nothing loads it now: it loads the next time the app opens, so "listo" can go out.
+            releaseLoad(null)
+            return
+        }
         lastStatus = "Loading model..."
         modelFailed = false
-        if (!libsLoaded) return
+        main.removeCallbacks(loadTimeout)
+        main.postDelayed(loadTimeout, LOAD_WAIT_MS)
         try {
             reloadModelNative(this)
         } catch (t: Throwable) {
             Log.w(TAG, "model reload failed: ${t.javaClass.simpleName}")
+            releaseLoad(null)
         }
+    }
+
+    /** The engine finished loading the downloaded model ([error] null) or failed: tell the page now. */
+    private fun releaseLoad(error: String?) {
+        main.removeCallbacks(loadTimeout)
+        loadGate.loaded(error)?.let { event("model_progress", it.toJson()) }
     }
 
     /** Abre la cámara para leer el QR del micrófono (otra PC). La cámara la pide el lector la primera vez. */
@@ -486,7 +506,11 @@ class NeoActivity : AppCompatActivity() {
             .put("status", status)
             .put("canDownload", true)
         // A download that is running, or that stopped with an error or a cancel: the page redraws it.
-        ModelDownloader.hub.status()?.let { o.put("download", it) }
+        // After the app was closed, a partial file left behind shows as a cancelled download.
+        val dl = ModelDownloader.hub.status() ?: if (has) null else ModelDownloadService.leftoverPartial(this)?.toJson()
+        dl?.let { o.put("download", it) }
+        // A model is in use: partial files nobody will continue only take space.
+        if (has && !failed) ModelDownloadService.cleanPartials(this)
         return o
     }
 
@@ -507,6 +531,8 @@ class NeoActivity : AppCompatActivity() {
         if (VoiceStatus.isLoadFailure(status)) modelFailed = true
         else if (VoiceStatus.clearsLoadFailure(status)) modelFailed = false
         event("mic_status", JSONObject().put("status", status))
+        if (status.startsWith("Ready")) releaseLoad(null)
+        else if (VoiceStatus.isLoadFailure(status)) releaseLoad(MSG_NO_CARGO)
     }
 
     fun onAudioLevel(level: Float) {
@@ -544,6 +570,7 @@ class NeoActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         ModelDownloader.hub.removeListener(dlListener)
+        main.removeCallbacks(loadTimeout)
         micCancelQuiet()
         if (nativeReady) {
             try {
@@ -572,6 +599,9 @@ class NeoActivity : AppCompatActivity() {
         private const val TAG = "NeoRecords"
         private const val REQ_MIC = 401
         private const val REQ_NOTIF = 402
+        /** Longest wait for the engine to load a downloaded model before "listo" goes out anyway. */
+        private const val LOAD_WAIT_MS = 3L * 60 * 1000
+        private const val MSG_NO_CARGO = "El modelo de voz se descargó, pero no cargó. Cierra la app y ábrela otra vez."
         const val ASSET_HOST = "appassets.androidplatform.net"
         const val ORIGIN = "https://$ASSET_HOST"
         const val START_URL = "$ORIGIN/assets/ui/index.html"

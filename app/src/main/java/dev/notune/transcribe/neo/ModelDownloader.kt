@@ -335,7 +335,78 @@ class ModelDownloader(
         }
 
         fun hex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
+
+        /** A partial file not written for this long is left over from a download or import that died. */
+        const val STALE_PART_MS = 10L * 60 * 1000
+
+        /**
+         * Which "*.part" files in the models folder can go: [files] is (name, lastModified). Partial imports
+         * (any name but [downloadPart]) go once nothing wrote them for [STALE_PART_MS]; the download's own
+         * partial file goes only when [dropDownloadPart] (a model is in use and nothing is downloading).
+         */
+        @JvmStatic
+        fun partialsToDelete(files: List<Pair<String, Long>>, downloadPart: String, now: Long, dropDownloadPart: Boolean): List<String> =
+            files.filter { (name, modified) ->
+                name.endsWith(".part") &&
+                    (if (name == downloadPart) dropDownloadPart else now - modified >= STALE_PART_MS)
+            }.map { it.first }
     }
+}
+
+/**
+ * Holds back the last "listo" of a download until the voice engine says it loaded the new model, so the
+ * page does not say "listo" while the model is still loading. A failed load turns it into an "error".
+ */
+class LoadGate {
+    private var waiting = false
+    private var held: DownloadState? = null
+    private var answered = false
+    private var failure: String? = null
+
+    /** The model is in place and the engine starts loading it. */
+    @Synchronized
+    fun loading() {
+        waiting = true
+        held = null
+        answered = false
+        failure = null
+    }
+
+    /** What to send to the page for [s] now; null = hold it back until [loaded]. */
+    @Synchronized
+    fun pass(s: DownloadState): DownloadState? {
+        if (s.state != ModelDownloader.LISTO) return s
+        if (waiting) {
+            held = s
+            return null
+        }
+        if (answered) {
+            answered = false
+            val f = failure
+            failure = null
+            return result(s, f)
+        }
+        return s
+    }
+
+    /** The engine finished loading ([error] null) or failed ([error] = message). What to send now, or null. */
+    @Synchronized
+    fun loaded(error: String?): DownloadState? {
+        if (!waiting) return null
+        waiting = false
+        val h = held
+        held = null
+        if (h == null) {
+            // "listo" did not arrive yet: it is changed when it comes.
+            answered = true
+            failure = error
+            return null
+        }
+        return result(h, error)
+    }
+
+    private fun result(listo: DownloadState, error: String?): DownloadState =
+        if (error == null) listo else DownloadState(ModelDownloader.ERROR, listo.done, listo.total, error)
 }
 
 /**
@@ -352,6 +423,8 @@ class DownloadHub(private val clock: () -> Long = { System.nanoTime() / 1_000_00
     private val cancelled = AtomicBoolean(false)
     private val listeners = CopyOnWriteArrayList<Listener>()
     @Volatile private var worker: ModelDownloader? = null
+    // Discard flag of a start asked while a cancelled run was still stopping (null = none).
+    private var restartDiscard: Boolean? = null
     @Volatile var last: DownloadState? = null
         private set
     private var sentAt = 0L
@@ -369,6 +442,7 @@ class DownloadHub(private val clock: () -> Long = { System.nanoTime() / 1_000_00
     }
 
     /** Marks the download as started; false if one is already running. */
+    @Synchronized
     fun begin(done: Long, total: Long): Boolean {
         if (!running.compareAndSet(false, true)) return false
         cancelled.set(false)
@@ -383,10 +457,44 @@ class DownloadHub(private val clock: () -> Long = { System.nanoTime() / 1_000_00
 
     /** Asks the running download to stop (the partial file stays). False if nothing is running. */
     fun cancel(): Boolean {
-        if (!running.get()) return false
-        cancelled.set(true)
+        synchronized(this) {
+            if (!running.get()) return false
+            cancelled.set(true)
+            restartDiscard = null
+        }
         worker?.abort()
         return true
+    }
+
+    /**
+     * A start asked while a cancelled run is still stopping (a slow connection): that run starts again
+     * as soon as it stops, instead of the tap being lost. False if no cancelled run is stopping.
+     */
+    @Synchronized
+    fun queueRestart(discard: Boolean): Boolean {
+        if (!running.get() || !cancelled.get()) return false
+        restartDiscard = (restartDiscard ?: false) || discard
+        return true
+    }
+
+    /**
+     * The run stopped with [s]. If a start was queued after a cancel (and the model is not done), the
+     * download stays running and the discard flag for the new run comes back; otherwise [beforeEnd]
+     * runs and the download ends with [s] (null comes back).
+     */
+    @Synchronized
+    fun finish(s: DownloadState, beforeEnd: () -> Unit = {}): Boolean? {
+        val again = restartDiscard
+        restartDiscard = null
+        if (again != null && s.state != ModelDownloader.LISTO) {
+            worker = null
+            cancelled.set(false)
+            publish(DownloadState(ModelDownloader.DESCARGANDO, if (again) 0L else s.done, s.total))
+            return again
+        }
+        beforeEnd()
+        end(s)
+        return null
     }
 
     @Synchronized
@@ -406,7 +514,9 @@ class DownloadHub(private val clock: () -> Long = { System.nanoTime() / 1_000_00
     }
 
     /** The download ended with [s] (listo, error or cancelado). */
+    @Synchronized
     fun end(s: DownloadState) {
+        restartDiscard = null
         worker = null
         last = s
         running.set(false)
