@@ -584,7 +584,7 @@ async function openNota() {
   const old = S.nota;
   if (old && old.loaded && String(old.cid) === String(S.cid) && !noteClosed()) {
     const vacio = textoVacio(old);
-    if (vacio) { old.rapidaIn = true; old.rapidaAuto = true; }
+    if (vacio && !old.edit) { old.rapidaIn = true; old.rapidaAuto = true; }    // con una tarjeta abierta para editar se ven las tarjetas (con «Listo/Cancelar»)
     if (vacio || !old.rapidaAuto || isTexto()) { go('nota'); refreshNota(); return; }    // la misma consulta: no se pierde lo escrito ni lo saltado
     // Se abrió como nota de texto vacía y ya no lo es (se pidió el SOAP o una plantilla): se abre de nuevo como la nota que es ahora. Lo escrito se conserva.
   }
@@ -609,7 +609,7 @@ async function loadNota() {
     modelStatus();
     if (N.draft && N.draft.terminada) { N.finished = true; if (br.turn) N.turn = br.turn; replace('revisar'); return; }    // ya se terminó: la PC no deja cambiar nada
     const tx = isTexto();
-    if (tx && textoVacio(N)) { N.rapidaIn = true; N.rapidaAuto = true; }    // nota de texto sin empezar: se abre directo el cuadro para dictar
+    if (tx && textoVacio(N) && !N.edit) { N.rapidaIn = true; N.rapidaAuto = true; }    // nota de texto sin empezar: se abre directo el cuadro para dictar
     const viejo = !!br.turn && !tx && N.draft && N.draft.modo === 'texto';      // el último turno era de la nota de texto y la nota ya es otra (se creó el SOAP): se empieza de nuevo
     if (br.turn && !viejo) applyTurn(br.turn, true);
     else if (N.rapidaIn || tx) render();           // nota rápida o de texto: primero habla la doctora, la IA no pregunta
@@ -749,7 +749,7 @@ async function retryJob() {
       try { br = await api('GET', '/api/v1/borrador?date=' + dayKey(S.day) + '&id=' + encodeURIComponent(N.cid)); }
       catch (e) { if (S.nota !== N || e.handled) return; N.busy = ''; N.err = errText(e); render(); return; }
       if (S.nota !== N) return;
-      if (br && br.draft && mine(br.draft) !== mine(N.draft)) { N.job = 0; N.refusedRaw = null; afterSent(N); applyTurn(Object.assign({ rapida: true, done: true, question: null }, br.turn || {}, { draft: br.draft }), false); return; }
+      if (br && br.draft && mine(br.draft) !== mine(N.draft)) { N.job = 0; if (N.sentRaw == null && N.refusedRaw != null) N.sentRaw = N.refusedRaw; N.refusedRaw = null; afterSent(N); applyTurn(Object.assign({ rapida: true, done: true, question: null }, br.turn || {}, { draft: br.draft }), false); return; }
       N.busy = '';
     }
     if (!String(N.text || '').trim()) N.text = N.last.box || N.last.text_es;
@@ -992,11 +992,12 @@ function askFinish() {
 async function doFinish() {
   const N = S.nota; S.sheet = null;
   if (aiBusy() || N.edit || N.saveAll) { render(); return; }
-  N.finishing = true; N.finishErr = ''; N.finishWarn = ''; render();
+  N.finishing = true; N.finishSent = false; N.finishErr = ''; N.finishWarn = ''; render();
   try {
     const r = await api('POST', '/api/v1/terminar', { date: dayKey(S.day), id: N.cid });
     if (r.warning) N.finishWarn = String(r.warning);          // p. ej. «No se guardó…»: se ve en Revisar
     addLocalCola(r.qid, 'Terminar');
+    N.finishSent = true;                                     // la PC ya lo recibió: ahora sí se puede ir
   } catch (e) { N.finishing = false; if (!e.handled) N.finishErr = errText(e); }
   render();
 }
@@ -1009,6 +1010,7 @@ async function micTap() {
   if (!N && !P) return;
   if (P && P.live) { P.live = false; if (S.mic.state === 'escuchando') { S.mic.state = 'transcribiendo'; render(); armTranscribe(); try { await call('micStop', {}, 15000); } catch (e) { S.mic.state = 'idle'; render(); } } else render(); return; }
   if (S.mic.state === 'idle') {
+    if (!P && N.edit && !N.busy) { toast(MSG_EDITANDO); return; }
     if (P ? !P.sid : (N.busy || N.edit)) return;
     if (!micOk()) { S.mic.err = dlActive() ? 'El modelo de voz se está descargando. Espera a que termine, o escribe.' : S.model.canDownload ? 'Falta el modelo de voz. Toca «Descargar modelo de voz», o escribe.' : 'Falta el modelo de voz. Entra a Ajustes e importa el modelo, o escribe tu respuesta.'; render(); return; }
     if (P) P.live = true;
@@ -1054,7 +1056,8 @@ function onEvent(ev, data) {
     const d = data && typeof data === 'object' ? data : {}, st = String(d.state || ''), was = S.dl.state;
     if (!DL_STATES.test(st)) return;
     setDl(d);
-    if (st === 'listo') { if (MIC_SIN_MODELO.test(S.mic.err)) S.mic.err = ''; modelStatus(); toast('Modelo de voz listo.'); }
+    if (/^(listo|error|cancelado)$/.test(st) && MIC_SIN_MODELO.test(S.mic.err)) S.mic.err = '';     // la descarga ya no corre: no se pide esperar
+    if (st === 'listo') { modelStatus(); toast('Modelo de voz listo.'); }
     if (st === was && st === 'descargando') dlPaint();          // solo cambian los números: no se redibuja la pantalla varias veces por segundo
     else render();
   }
@@ -1105,13 +1108,14 @@ async function dlStart(o) {             // o.allowMobile: ya dijo que sí con da
       S.sheet = { type: 'confirm', title: 'Descargar con datos del celular', text: 'Estás con datos del celular. El modelo pesa ' + DL_MB + ' MB. ¿Descargar de todos modos?', ok: 'Sí, descargar', act: 'dlMovil', arg: o.discard ? '1' : '', cancel: 'Mejor con wifi' };
     } else if (S.dl.state === 'pidiendo') { S.dl.state = DL_STATES.test(String(r.state || '')) ? r.state : 'descargando'; S.dl.at = Date.now(); }      // si ya llegó un aviso de avance, ese manda
   } catch (e) {
+    if (MIC_SIN_MODELO.test(S.mic.err)) S.mic.err = '';
     S.dl = Object.assign(newDl(), { state: 'error', msg: e && e.message && e.message !== MSG_RED && e.message !== MSG_NOAPP ? errText(e) : 'No se pudo empezar la descarga. Intenta otra vez.', done: prev.done, total: prev.total, at: Date.now(), local: true });
   }
   render();
 }
 async function dlCancel() {             // la app guarda lo que ya bajó: después se puede continuar
   try { await call('modelDownloadCancel', {}, 10000); } catch (e) { toast('No se pudo cancelar. Intenta otra vez.'); return; }
-  if (S.dl.state === 'descargando' || S.dl.state === 'pidiendo') { S.dl.state = 'cancelado'; S.dl.at = Date.now(); render(); }
+  if (S.dl.state === 'descargando' || S.dl.state === 'pidiendo') { S.dl.state = 'cancelado'; S.dl.at = Date.now(); if (MIC_SIN_MODELO.test(S.mic.err)) S.mic.err = ''; render(); }
 }
 // El cuadro grande de Ajustes: botón de descargar, barra con porcentaje y MB, cancelar, y qué hacer si falla.
 function dlFull() {
@@ -1671,7 +1675,7 @@ function dockRow(N) {
   const t = N.turn || {};
   const row = (h) => '<div class="drow">' + h + '</div>';
   if (noteClosed()) return '';
-  if (N.finishing) return row(HOME_BTN);                               // la nota se está terminando: ya puede irse
+  if (N.finishing) return N.finishSent ? row(HOME_BTN) : '';          // la PC ya recibió «Terminar»: ya puede irse (antes, solo «Terminando la nota…»)
   if (!(t.done || t.rapida || (isTexto() && notaHecha(N)))) return '';
   if (N.saveAll) return row('<button class="btn save block" data-act="saveAll" disabled>' + spin() + 'Guardando ' + N.saveAll.i + ' de ' + N.saveAll.n + '…</button>');
   if (canSaveAll(N)) return row('<button class="btn save block" data-act="saveAll">Guardar todo en Neo</button>');
@@ -1695,10 +1699,10 @@ function vNota() {
   if (!closed && noteMode() === 'simple') m += '<div class="msg warn">' + ic('note') + '<span>Esta nota ya tiene texto sin SOAP. La IA escribirá cada parte como un párrafo nuevo.</span></div>';
   m += sections().map(card).join('');
   if (closed) return { top, main: m, bar: '<button class="btn primary block" data-act="revisar">Ver el resumen</button>' };
-  m += '<div class="card flat center finish">' + saveAllBtn(N) + finishBtn(N) + (N.finishing ? HOME_BTN : '') +
+  m += '<div class="card flat center finish">' + saveAllBtn(N) + finishBtn(N) + (N.finishing && N.finishSent ? HOME_BTN : '') +
     (N.finishErr ? '<div class="msg err" role="alert">' + ic('alert') + '<span>' + esc(N.finishErr) + '</span></div>' : '') +
     (N.finishWarn ? '<div class="msg warn" role="alert">' + ic('alert') + '<span>' + esc(N.finishWarn) + '</span></div>' : '') +
-    '<p class="hint">' + (N.edit ? MSG_EDITANDO : N.finishing ? MSG_SOLA : tx ? 'Primero toca «Guardar todo en Neo». Al terminar se agrega lo que el cliente declinó.' : 'Primero guarda cada sección (o toca «Guardar todo en Neo»). Al terminar se agrega lo que el cliente declinó.') + '</p></div>';
+    '<p class="hint">' + (N.edit ? MSG_EDITANDO : N.finishing && N.finishSent ? MSG_SOLA : N.finishing ? 'Espera: se está mandando a la computadora.' : tx ? 'Primero toca «Guardar todo en Neo». Al terminar se agrega lo que el cliente declinó.' : 'Primero guarda cada sección (o toca «Guardar todo en Neo»). Al terminar se agrega lo que el cliente declinó.') + '</p></div>';
   // dock del micrófono
   const ms = S.mic.state, busy = N.busy === 'ia';
   const showBox = N.typing || !!N.text;
@@ -1754,7 +1758,7 @@ function vRevisar() {
   if (q.length) m += '<div class="card flat"><h3>Lo que va para Neo</h3>' + colaItemsHtml(q) + '</div>';
   const fin = N.finished || d.terminada;
   const bar = fin ? '<button class="btn ghost block" data-act="corregirNota">Corregir algo</button><button class="btn primary block" data-act="home">Volver a las consultas</button>'
-    : saveAllBtn(N) + finishBtn(N) + (N.finishing ? HOME_BTN + '<p class="note">' + MSG_SOLA + '</p>' : '') + (N.edit ? '<p class="note">' + MSG_EDITANDO + '</p>' : '');
+    : saveAllBtn(N) + finishBtn(N) + (N.finishing && N.finishSent ? HOME_BTN + '<p class="note">' + MSG_SOLA + '</p>' : '') + (N.edit ? '<p class="note">' + MSG_EDITANDO + '</p>' : '');
   return { top, main: m, bar };
 }
 
